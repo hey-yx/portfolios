@@ -6289,6 +6289,9 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
     let wallpaperCacheDbPromise = null;
     let activeWallpaperObjectUrl = "";
     let activeWallpaperKey = "";
+    let bingMetaPromise = null;
+    let bingPrefetchDay = "";
+    let bingPrefetchPromise = null;
     let wallpaperRequestToken = 0;
 
     const getWallpaperUrl = () => {
@@ -6384,6 +6387,145 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
       }
     };
 
+    // 官方 HPImageArchive 没有 CORS 头，元数据经自建 meta 代理转发；
+    // 图片本身（bing.com/th）带 access-control-allow-origin: *，页面直接 fetch。
+    const fetchBingMeta = () => {
+      if (bingMetaPromise) {
+        return bingMetaPromise;
+      }
+
+      const metaUrl = `https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=zh-CN`;
+      const proxied = `https://meta.itcox.cn/?url=${encodeURIComponent(metaUrl)}`;
+
+      bingMetaPromise = fetch(proxied, { mode: "cors", credentials: "omit" })
+        .then((response) => {
+          if (!response.ok) {
+            throw new Error(`bing meta ${response.status}`);
+          }
+
+          return response.json();
+        })
+        .then((data) => {
+          const images = Array.isArray(data?.images) ? data.images : [];
+
+          if (!images.length) {
+            throw new Error("bing meta empty");
+          }
+
+          return images.map((image) => {
+            const path = typeof image.url === "string" ? image.url.split("&")[0] : "";
+            return path ? `https://www.bing.com${path}&w=${wallpaperResolution}` : "";
+          });
+        })
+        .catch((error) => {
+          bingMetaPromise = null;
+          throw error;
+        });
+
+      return bingMetaPromise;
+    };
+
+    const resolveBingImageUrls = async () => {
+      let urls = [];
+
+      try {
+        urls = await fetchBingMeta();
+      } catch {
+        // 元数据拿不到就退回 biturl.top 重定向链（带 CORS，能 fetch）。
+        urls = [0, 1, 2, 3, 4, 5, 6, 7].map(
+          (index) => `https://bing.biturl.top/?resolution=${wallpaperResolution}&format=image&index=${index}&mkt=zh-CN`,
+        );
+      }
+
+      return urls;
+    };
+
+    // 页面加载后后台静默下载当天 8 张进 IndexedDB：
+    // 首屏和「换一张」都直接命中缓存，零等待。
+    const prefetchBingWallpapers = () => {
+      const today = getWallpaperDayKey();
+
+      if (bingPrefetchPromise && bingPrefetchDay === today) {
+        return bingPrefetchPromise;
+      }
+
+      bingPrefetchDay = today;
+      bingPrefetchPromise = (async () => {
+        const db = await getWallpaperCacheDb();
+
+        if (!db) {
+          return;
+        }
+
+        const urls = await resolveBingImageUrls();
+        const cachedKeys = new Set();
+
+        try {
+          const store = db.transaction(wallpaperCacheStore, "readonly").objectStore(wallpaperCacheStore);
+          const keys = await new Promise((resolve) => {
+            const request = store.getAllKeys();
+
+            request.onsuccess = () => resolve(request.result ?? []);
+            request.onerror = () => resolve([]);
+          });
+
+          for (const key of keys) {
+            cachedKeys.add(String(key));
+          }
+        } catch {
+          // 读不到键列表就当缓存为空，全部重下
+        }
+
+        const queue = [];
+
+        for (let index = 0; index < urls.length; index += 1) {
+          const cacheKey = `${today}:${wallpaperResolution}:${index}`;
+          const url = urls[index];
+
+          if (!url || cachedKeys.has(cacheKey)) {
+            continue;
+          }
+
+          // 当前正在显示的这张由 applyBackground 的按需加载负责，预取跳过避免重复下载。
+          if (index === Number(newTabState.wallpaperIndex)) {
+            continue;
+          }
+
+          queue.push(
+            (async () => {
+              try {
+                const response = await fetch(url, { mode: "cors", credentials: "omit" });
+
+                if (!response.ok) {
+                  return;
+                }
+
+                const blob = await response.blob();
+
+                if (!blob.type.startsWith("image/")) {
+                  return;
+                }
+
+                await writeWallpaperCache(db, cacheKey, { blob, savedAt: Date.now() });
+              } catch {
+                // 单张失败不阻塞其余预取
+              }
+            })(),
+          );
+        }
+
+        await Promise.all(queue);
+
+        if (queue.length) {
+          pruneWallpaperCache(db);
+        }
+      })().catch(() => {
+        // 预取整体失败不影响本次使用，次日再试
+      });
+
+      return bingPrefetchPromise;
+    };
+
     const loadBingWallpaper = async (index) => {
       const cacheKey = `${getWallpaperDayKey()}:${wallpaperResolution}:${index}`;
       const db = await getWallpaperCacheDb();
@@ -6396,7 +6538,8 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
         }
       }
 
-      const sourceUrl = `https://bing.biturl.top/?resolution=${wallpaperResolution}&format=image&index=${index}&mkt=zh-CN`;
+      const urls = await resolveBingImageUrls();
+      const sourceUrl = urls[index] ?? urls[0];
       const response = await fetch(sourceUrl, { mode: "cors", credentials: "omit" });
 
       if (!response.ok) {
@@ -6521,6 +6664,9 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
         paintBackground(wallpaperUrl);
         return;
       }
+
+      // 必应来源下启动后台预取：当前图先走缓存/直下，其余 7 张静默补齐。
+      prefetchBingWallpapers();
 
       const wallpaperKey = String(newTabState.wallpaperIndex);
 
