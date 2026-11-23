@@ -192,6 +192,18 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
               <span class="new-tab-submenu__dot new-tab-submenu__dot--none" aria-hidden="true"></span>
               <span>换一张</span>
             </button>
+            <button class="new-tab-submenu__item" type="button" role="menuitemradio" aria-checked="false" data-wallpaper-pin="3" hidden>
+              <span class="new-tab-submenu__dot" aria-hidden="true"></span>
+              <span>固定 3 天</span>
+            </button>
+            <button class="new-tab-submenu__item" type="button" role="menuitemradio" aria-checked="false" data-wallpaper-pin="7" hidden>
+              <span class="new-tab-submenu__dot" aria-hidden="true"></span>
+              <span>固定 7 天</span>
+            </button>
+            <button class="new-tab-submenu__item new-tab-submenu__item--action" type="button" data-wallpaper-unpin-menu hidden>
+              <span class="new-tab-submenu__dot new-tab-submenu__dot--none" aria-hidden="true"></span>
+              <span>取消固定</span>
+            </button>
           </div>
         </div>
 
@@ -405,6 +417,17 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
                 <button class="btn btn-outline btn-sm" type="button" data-wallpaper-shuffle>换一张</button>
               </div>
             </label>
+            <div class="form-control grid min-w-0 gap-1.5 col-span-full" data-wallpaper-bing-pin>
+              <div class="label">
+                <span class="label-text">固定当前壁纸</span>
+                <span class="label-text-alt text-ink-2" data-wallpaper-pin-status>未固定</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button class="btn btn-outline btn-sm" type="button" data-wallpaper-pin="3">固定 3 天</button>
+                <button class="btn btn-outline btn-sm" type="button" data-wallpaper-pin="7">固定 7 天</button>
+                <button class="btn btn-ghost btn-sm" type="button" data-wallpaper-unpin>取消固定</button>
+              </div>
+            </div>
             <label class="form-control grid min-w-0 gap-1.5 col-span-full" data-wallpaper-custom>
               <span class="label">
                 <span class="label-text">{newTabConfig.settings.backgroundUrlLabel}</span>
@@ -2708,8 +2731,9 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
       flex: none;
     }
 
-    /* 必应来源下，自定义图的两个字段收起 */
-    [data-wallpaper-custom].is-collapsed {
+    /* 必应来源下，自定义图的两个字段收起；自定义来源下，必应固定区收起 */
+    [data-wallpaper-custom].is-collapsed,
+    [data-wallpaper-bing-pin].is-collapsed {
       display: none !important;
     }
 
@@ -2881,6 +2905,7 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
       backgroundOpacity: defaultBackgroundOpacity,
       backgroundSource: "custom",
       wallpaperIndex: 0,
+      pinnedWallpaper: null,
       groupColumns: 3,
       pageWidth: 992,
       uiScale: 100,
@@ -3067,6 +3092,26 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
       };
     };
 
+    const normalizePinnedWallpaper = (value) => {
+      if (!isPlainObject(value)) {
+        return null;
+      }
+
+      const expiresAt = Number(value.expiresAt);
+
+      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+        return null;
+      }
+
+      const days = Number(value.days);
+
+      return {
+        days: days === 3 || days === 7 ? days : null,
+        expiresAt,
+        url: typeof value.url === "string" ? value.url.trim() : "",
+      };
+    };
+
     const normalizeNewTabState = (value) => {
       const fallback = defaultState();
 
@@ -3091,6 +3136,7 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
         wallpaperIndex: Number.isFinite(Number(value.wallpaperIndex))
           ? Math.min(7, Math.max(0, Math.floor(Number(value.wallpaperIndex))))
           : 0,
+        pinnedWallpaper: value.backgroundSource === "bing" ? normalizePinnedWallpaper(value.pinnedWallpaper) : null,
         groupColumns: [2, 3, 4].includes(Number(value.groupColumns)) ? Number(value.groupColumns) : 3,
         pageWidth: Number.isFinite(Number(value.pageWidth))
           ? Math.min(1920, Math.max(896, Math.round(Number(value.pageWidth))))
@@ -6281,9 +6327,12 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
     const wallpaperCacheName = "ntab-wallpaper-cache";
     const wallpaperCacheStore = "images";
     const wallpaperCacheMaxAge = 7 * 24 * 60 * 60 * 1000;
+    const pinnedWallpaperCacheKey = "pinned:current";
     let wallpaperCacheDbPromise = null;
     let activeWallpaperObjectUrl = "";
     let activeWallpaperKey = "";
+    let activeWallpaperBlob = null;
+    let activeWallpaperSourceUrl = "";
     let bingMetaDay = "";
     let bingMetaPromise = null;
     let bingPrefetchDay = "";
@@ -6361,7 +6410,21 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
         }
       });
 
+    const deleteWallpaperCache = (db, key) =>
+      new Promise((resolve) => {
+        try {
+          const tx = db.transaction(wallpaperCacheStore, "readwrite");
+
+          tx.objectStore(wallpaperCacheStore).delete(key);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch {
+          resolve(false);
+        }
+      });
+
     // 必应每天 8 个 index 都会换图，缓存 key 带日期；超过 7 天的旧图顺手删掉。
+    // 固定壁纸的独立 key 不受 7 天清理影响，由到期时间控制。
     const pruneWallpaperCache = (db) => {
       try {
         const cutoff = Date.now() - wallpaperCacheMaxAge;
@@ -6375,7 +6438,7 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
             return;
           }
 
-          if (!cursor.value || Number(cursor.value.savedAt) < cutoff) {
+          if (cursor.key !== pinnedWallpaperCacheKey && (!cursor.value || Number(cursor.value.savedAt) < cutoff)) {
             cursor.delete();
           }
 
@@ -6547,7 +6610,7 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
               return;
             }
 
-            await writeWallpaperCache(db, cacheKey, { blob, savedAt: Date.now() });
+            await writeWallpaperCache(db, cacheKey, { blob, sourceUrl: url, savedAt: Date.now() });
             wroteAny = true;
           } catch {
             // 单张失败不阻塞其余预取
@@ -6590,20 +6653,7 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
       }
     };
 
-    const loadBingWallpaper = async (index) => {
-      const cacheKey = `${getWallpaperDayKey()}:${wallpaperResolution}:${index}`;
-      const db = await getWallpaperCacheDb();
-
-      if (db) {
-        const cached = await readWallpaperCache(db, cacheKey);
-
-        if (cached?.blob instanceof Blob) {
-          return URL.createObjectURL(cached.blob);
-        }
-      }
-
-      const urls = await resolveBingImageUrls();
-      const sourceUrl = urls[index] ?? urls[0];
+    const fetchBingImageBlob = async (sourceUrl) => {
       const response = await fetch(sourceUrl, { mode: "cors", credentials: "omit" });
 
       if (!response.ok) {
@@ -6616,12 +6666,161 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
         throw new Error("wallpaper is not an image");
       }
 
+      return blob;
+    };
+
+    const loadBingWallpaper = async (index) => {
+      const cacheKey = `${getWallpaperDayKey()}:${wallpaperResolution}:${index}`;
+      const db = await getWallpaperCacheDb();
+
       if (db) {
-        await writeWallpaperCache(db, cacheKey, { blob, savedAt: Date.now() });
+        const cached = await readWallpaperCache(db, cacheKey);
+
+        if (cached?.blob instanceof Blob) {
+          return {
+            objectUrl: URL.createObjectURL(cached.blob),
+            blob: cached.blob,
+            sourceUrl: typeof cached.sourceUrl === "string" ? cached.sourceUrl : "",
+          };
+        }
+      }
+
+      const urls = await resolveBingImageUrls();
+      const sourceUrl = urls[index] ?? urls[0];
+      const blob = await fetchBingImageBlob(sourceUrl);
+
+      if (db) {
+        await writeWallpaperCache(db, cacheKey, { blob, sourceUrl, savedAt: Date.now() });
         pruneWallpaperCache(db);
       }
 
-      return URL.createObjectURL(blob);
+      return {
+        objectUrl: URL.createObjectURL(blob),
+        blob,
+        sourceUrl,
+      };
+    };
+
+    const loadPinnedWallpaper = async (pinned) => {
+      const db = await getWallpaperCacheDb();
+
+      if (db) {
+        const cached = await readWallpaperCache(db, pinnedWallpaperCacheKey);
+
+        if (cached?.blob instanceof Blob) {
+          return {
+            objectUrl: URL.createObjectURL(cached.blob),
+            blob: cached.blob,
+            sourceUrl: pinned.url || (typeof cached.sourceUrl === "string" ? cached.sourceUrl : ""),
+          };
+        }
+      }
+
+      if (!pinned.url) {
+        throw new Error("pinned wallpaper missing");
+      }
+
+      const blob = await fetchBingImageBlob(pinned.url);
+
+      if (db) {
+        await writeWallpaperCache(db, pinnedWallpaperCacheKey, {
+          blob,
+          sourceUrl: pinned.url,
+          savedAt: Date.now(),
+        });
+      }
+
+      return {
+        objectUrl: URL.createObjectURL(blob),
+        blob,
+        sourceUrl: pinned.url,
+      };
+    };
+
+    const clearPinnedWallpaper = () => {
+      newTabState.pinnedWallpaper = null;
+      getWallpaperCacheDb().then((db) => {
+        if (db) {
+          deleteWallpaperCache(db, pinnedWallpaperCacheKey);
+        }
+      });
+    };
+
+    const getActivePinnedWallpaper = () => {
+      if (newTabState.backgroundSource !== "bing" || !newTabState.pinnedWallpaper) {
+        return null;
+      }
+
+      if (Number(newTabState.pinnedWallpaper.expiresAt) <= Date.now()) {
+        clearPinnedWallpaper();
+        writeStoredState();
+        return null;
+      }
+
+      return newTabState.pinnedWallpaper;
+    };
+
+    const formatPinnedRemaining = (expiresAt) => {
+      const diffMs = Math.max(0, Number(expiresAt) - Date.now());
+      const totalHours = Math.ceil(diffMs / (60 * 60 * 1000));
+      const days = Math.floor(totalHours / 24);
+      const hours = totalHours % 24;
+
+      if (days > 0 && hours > 0) {
+        return `剩余 ${days} 天 ${hours} 小时`;
+      }
+
+      if (days > 0) {
+        return `剩余 ${days} 天`;
+      }
+
+      return `剩余 ${Math.max(1, totalHours)} 小时`;
+    };
+
+    const pinCurrentBingWallpaper = async (days) => {
+      if (newTabState.backgroundSource !== "bing") {
+        return;
+      }
+
+      const targetDays = days === 7 ? 7 : 3;
+      const db = await getWallpaperCacheDb();
+      let blob = activeWallpaperBlob;
+      let sourceUrl = activeWallpaperSourceUrl;
+
+      if (!(blob instanceof Blob)) {
+        const urls = await resolveBingImageUrls();
+        sourceUrl = urls[newTabState.wallpaperIndex] ?? urls[0] ?? getWallpaperUrl();
+        blob = await fetchBingImageBlob(sourceUrl);
+      } else if (!sourceUrl) {
+        try {
+          const urls = await resolveBingImageUrls();
+          sourceUrl = urls[newTabState.wallpaperIndex] ?? urls[0] ?? "";
+        } catch {
+          sourceUrl = getWallpaperUrl();
+        }
+      }
+
+      if (db && blob instanceof Blob) {
+        await writeWallpaperCache(db, pinnedWallpaperCacheKey, {
+          blob,
+          sourceUrl,
+          savedAt: Date.now(),
+        });
+      }
+
+      newTabState.pinnedWallpaper = {
+        days: targetDays,
+        expiresAt: Date.now() + targetDays * 24 * 60 * 60 * 1000,
+        url: sourceUrl || getWallpaperUrl(),
+      };
+
+      activeWallpaperBlob = blob;
+      activeWallpaperSourceUrl = sourceUrl;
+      activeWallpaperKey = "pinned";
+      writeStoredState();
+      syncSettingsControls();
+      syncWallpaperControls();
+      setStatus(`已固定当前壁纸 ${targetDays} 天`);
     };
 
     const releaseWallpaperObjectUrl = () => {
@@ -6631,6 +6830,8 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
       }
 
       activeWallpaperKey = "";
+      activeWallpaperBlob = null;
+      activeWallpaperSourceUrl = "";
     };
 
     const applyGroupColumns = () => {
@@ -6711,6 +6912,7 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
     };
 
     // 必应壁纸先走 IndexedDB 缓存，命中就直接用 blob URL；没命中才请求并写回。
+    // 固定期间优先读取独立的 pinned 缓存，到期自动恢复每日轮播。
     // 自定义图片保持同步直挂，不占缓存空间。
     const applyBackground = () => {
       const wallpaperUrl = getWallpaperUrl();
@@ -6731,37 +6933,50 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
         return;
       }
 
-      const wallpaperKey = String(newTabState.wallpaperIndex);
+      const activePinned = getActivePinnedWallpaper();
+      const wallpaperKey = activePinned ? "pinned" : String(newTabState.wallpaperIndex);
 
       if (activeWallpaperObjectUrl && activeWallpaperKey === wallpaperKey) {
         paintBackground(activeWallpaperObjectUrl);
-        scheduleBingPrefetch();
+
+        if (!activePinned) {
+          scheduleBingPrefetch();
+        }
+
         return;
       }
 
       const token = ++wallpaperRequestToken;
+      const loader = activePinned
+        ? loadPinnedWallpaper(activePinned)
+        : loadBingWallpaper(newTabState.wallpaperIndex);
 
-      loadBingWallpaper(newTabState.wallpaperIndex)
-        .then((objectUrl) => {
+      loader
+        .then((result) => {
           if (token !== wallpaperRequestToken) {
-            URL.revokeObjectURL(objectUrl);
+            URL.revokeObjectURL(result.objectUrl);
             return;
           }
 
           releaseWallpaperObjectUrl();
-          activeWallpaperObjectUrl = objectUrl;
+          activeWallpaperObjectUrl = result.objectUrl;
           activeWallpaperKey = wallpaperKey;
-          paintBackground(objectUrl);
-          // 等当前壁纸就绪后再在空闲时逐张补齐其余 7 张，避免与首屏抢带宽。
-          scheduleBingPrefetch();
+          activeWallpaperBlob = result.blob ?? null;
+          activeWallpaperSourceUrl = result.sourceUrl || "";
+          paintBackground(result.objectUrl);
+
+          // 固定期间不触发其余 7 张的预取；恢复轮播后再在空闲时补齐。
+          if (!activePinned) {
+            scheduleBingPrefetch();
+          }
         })
         .catch(() => {
           if (token !== wallpaperRequestToken) {
             return;
           }
 
-          // 取不到就退回直接挂 URL，浏览器可能还能自己加载出来。
-          paintBackground(wallpaperUrl);
+          // 固定缓存损坏且无可用兜底时退回当前必应地址
+          paintBackground(activePinned?.url || wallpaperUrl);
         });
     };
 
@@ -6813,6 +7028,9 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
     };
 
     const syncWallpaperControls = () => {
+      const isBing = newTabState.backgroundSource === "bing";
+      const activePinned = getActivePinnedWallpaper();
+
       document.querySelectorAll("[data-wallpaper-source]").forEach((button) => {
         if (button instanceof HTMLElement) {
           button.setAttribute(
@@ -6825,14 +7043,57 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
       const shuffleItem = document.querySelector("[data-wallpaper-shuffle-menu]");
 
       if (shuffleItem instanceof HTMLElement) {
-        shuffleItem.hidden = newTabState.backgroundSource !== "bing";
+        shuffleItem.hidden = !isBing;
+      }
+
+      document.querySelectorAll("[data-wallpaper-menu] [data-wallpaper-pin]").forEach((button) => {
+        if (button instanceof HTMLElement) {
+          const days = Number(button.dataset.wallpaperPin);
+          button.hidden = !isBing;
+          button.setAttribute("aria-checked", activePinned?.days === days ? "true" : "false");
+        }
+      });
+
+      const unpinMenuItem = document.querySelector("[data-wallpaper-unpin-menu]");
+
+      if (unpinMenuItem instanceof HTMLElement) {
+        unpinMenuItem.hidden = !isBing || !activePinned;
       }
 
       document.querySelectorAll("[data-wallpaper-custom]").forEach((field) => {
         if (field instanceof HTMLElement) {
-          field.classList.toggle("is-collapsed", newTabState.backgroundSource === "bing");
+          field.classList.toggle("is-collapsed", isBing);
         }
       });
+
+      document.querySelectorAll("[data-wallpaper-bing-pin]").forEach((field) => {
+        if (field instanceof HTMLElement) {
+          field.classList.toggle("is-collapsed", !isBing);
+        }
+      });
+
+      const pinStatus = document.querySelector("[data-wallpaper-pin-status]");
+
+      if (pinStatus instanceof HTMLElement) {
+        pinStatus.textContent = activePinned
+          ? `已固定（${formatPinnedRemaining(activePinned.expiresAt)}）`
+          : "未固定（每日随必应更新）";
+      }
+
+      document.querySelectorAll("[data-wallpaper-bing-pin] [data-wallpaper-pin]").forEach((button) => {
+        if (button instanceof HTMLButtonElement) {
+          const days = Number(button.dataset.wallpaperPin);
+          const isCurrent = activePinned?.days === days;
+          button.classList.toggle("btn-primary", isCurrent);
+          button.classList.toggle("btn-outline", !isCurrent);
+        }
+      });
+
+      const unpinButton = document.querySelector("[data-wallpaper-unpin]");
+
+      if (unpinButton instanceof HTMLButtonElement) {
+        unpinButton.disabled = !activePinned;
+      }
     };
 
     const renderAll = () => {
@@ -7198,7 +7459,13 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
 
       group.querySelectorAll("[data-wallpaper-source]").forEach((button) => {
         button.addEventListener("click", () => {
-          newTabState.backgroundSource = button.dataset.wallpaperSource === "bing" ? "bing" : "custom";
+          const nextSource = button.dataset.wallpaperSource === "bing" ? "bing" : "custom";
+
+          if (nextSource !== "bing") {
+            clearPinnedWallpaper();
+          }
+
+          newTabState.backgroundSource = nextSource;
           persistConfigChange("已保存");
           syncSettingsControls();
           syncWallpaperControls();
@@ -7207,10 +7474,28 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
       });
 
       group.querySelector("[data-wallpaper-shuffle-menu]")?.addEventListener("click", () => {
+        clearPinnedWallpaper();
         newTabState.wallpaperIndex = (newTabState.wallpaperIndex + 1) % 8;
         persistConfigChange("已换一张");
         syncSettingsControls();
         syncWallpaperControls();
+        setOpen(false);
+      });
+
+      group.querySelectorAll("[data-wallpaper-pin]").forEach((button) => {
+        button.addEventListener("click", () => {
+          const days = Number(button.dataset.wallpaperPin);
+          pinCurrentBingWallpaper(days).catch(() => {
+            setStatus("固定壁纸失败");
+          });
+          setOpen(false);
+        });
+      });
+
+      group.querySelector("[data-wallpaper-unpin-menu]")?.addEventListener("click", () => {
+        clearPinnedWallpaper();
+        persistConfigChange("已取消固定");
+        syncSettingsControls();
         syncWallpaperControls();
         setOpen(false);
       });
@@ -7574,16 +7859,44 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
           return;
         }
 
-        newTabState.backgroundSource = backgroundSourceInput.value === "bing" ? "bing" : "custom";
+        const nextSource = backgroundSourceInput.value === "bing" ? "bing" : "custom";
+
+        if (nextSource !== "bing") {
+          clearPinnedWallpaper();
+        }
+
+        newTabState.backgroundSource = nextSource;
         persistConfigChange("已保存");
         syncSettingsControls();
         syncWallpaperControls();
       });
 
       wallpaperShuffleButton?.addEventListener("click", () => {
+        clearPinnedWallpaper();
         newTabState.wallpaperIndex = (newTabState.wallpaperIndex + 1) % 8;
         persistConfigChange("已换一张");
         syncSettingsControls();
+        syncWallpaperControls();
+      });
+
+      settings.querySelectorAll("[data-wallpaper-pin]").forEach((button) => {
+        button.addEventListener("click", () => {
+          if (!(button instanceof HTMLElement)) {
+            return;
+          }
+
+          const days = Number(button.dataset.wallpaperPin);
+          pinCurrentBingWallpaper(days).catch(() => {
+            setStatus("固定壁纸失败");
+          });
+        });
+      });
+
+      settings.querySelector("[data-wallpaper-unpin]")?.addEventListener("click", () => {
+        clearPinnedWallpaper();
+        persistConfigChange("已取消固定");
+        syncSettingsControls();
+        syncWallpaperControls();
       });
 
       backgroundInput?.addEventListener("input", () => {
