@@ -1,21 +1,16 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
 import {
-  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronUp,
-  Dices,
   EllipsisVertical,
   GripVertical,
   Image as ImageIcon,
   Info,
-  Layers,
-  LayoutGrid,
   PencilLine,
   Plus,
   RefreshCw,
-  Spline,
   Search,
   Settings,
   Trash2,
@@ -6289,9 +6284,13 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
     let wallpaperCacheDbPromise = null;
     let activeWallpaperObjectUrl = "";
     let activeWallpaperKey = "";
+    let bingMetaDay = "";
     let bingMetaPromise = null;
     let bingPrefetchDay = "";
     let bingPrefetchPromise = null;
+    let bingPrefetchTimer = 0;
+    let bingPrefetchIdleId = 0;
+    let bingPrefetchToken = 0;
     let wallpaperRequestToken = 0;
 
     const getWallpaperUrl = () => {
@@ -6390,10 +6389,13 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
     // 官方 HPImageArchive 没有 CORS 头，元数据经自建 meta 代理转发；
     // 图片本身（bing.com/th）带 access-control-allow-origin: *，页面直接 fetch。
     const fetchBingMeta = () => {
-      if (bingMetaPromise) {
+      const today = getWallpaperDayKey();
+
+      if (bingMetaPromise && bingMetaDay === today) {
         return bingMetaPromise;
       }
 
+      bingMetaDay = today;
       const metaUrl = `https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=zh-CN`;
       const proxied = `https://meta.itcox.cn/?url=${encodeURIComponent(metaUrl)}`;
 
@@ -6440,8 +6442,24 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
       return urls;
     };
 
-    // 页面加载后后台静默下载当天 8 张进 IndexedDB：
-    // 首屏和「换一张」都直接命中缓存，零等待。
+    const cancelBingPrefetch = () => {
+      bingPrefetchToken += 1;
+
+      if (bingPrefetchTimer) {
+        window.clearTimeout(bingPrefetchTimer);
+        bingPrefetchTimer = 0;
+      }
+
+      if (bingPrefetchIdleId && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(bingPrefetchIdleId);
+        bingPrefetchIdleId = 0;
+      }
+
+      bingPrefetchPromise = null;
+    };
+
+    // 当前壁纸显示后在空闲时串行补齐当天其余 7 张进 IndexedDB：
+    // 先查本地缓存，全部命中时不发任何网络请求；未命中时从下一张起逐张下载，避免抢占首屏带宽。
     const prefetchBingWallpapers = () => {
       const today = getWallpaperDayKey();
 
@@ -6449,15 +6467,15 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
         return bingPrefetchPromise;
       }
 
+      const token = ++bingPrefetchToken;
       bingPrefetchDay = today;
       bingPrefetchPromise = (async () => {
         const db = await getWallpaperCacheDb();
 
-        if (!db) {
+        if (!db || token !== bingPrefetchToken || newTabState.backgroundSource !== "bing") {
           return;
         }
 
-        const urls = await resolveBingImageUrls();
         const cachedKeys = new Set();
 
         try {
@@ -6476,47 +6494,67 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
           // 读不到键列表就当缓存为空，全部重下
         }
 
-        const queue = [];
+        const currentIndex = Number(newTabState.wallpaperIndex);
+        const missingIndices = [];
 
-        for (let index = 0; index < urls.length; index += 1) {
+        for (let offset = 1; offset < 8; offset += 1) {
+          const index = (currentIndex + offset) % 8;
           const cacheKey = `${today}:${wallpaperResolution}:${index}`;
-          const url = urls[index];
 
-          if (!url || cachedKeys.has(cacheKey)) {
-            continue;
+          if (!cachedKeys.has(cacheKey)) {
+            missingIndices.push(index);
+          }
+        }
+
+        if (!missingIndices.length || token !== bingPrefetchToken || newTabState.backgroundSource !== "bing") {
+          return;
+        }
+
+        const urls = await resolveBingImageUrls();
+        let wroteAny = false;
+
+        for (const index of missingIndices) {
+          if (token !== bingPrefetchToken || newTabState.backgroundSource !== "bing") {
+            return;
           }
 
-          // 当前正在显示的这张由 applyBackground 的按需加载负责，预取跳过避免重复下载。
+          // 用户刚切到这张时由 loadBingWallpaper 负责，跳过避免重复下载。
           if (index === Number(newTabState.wallpaperIndex)) {
             continue;
           }
 
-          queue.push(
-            (async () => {
-              try {
-                const response = await fetch(url, { mode: "cors", credentials: "omit" });
+          const cacheKey = `${today}:${wallpaperResolution}:${index}`;
+          const url = urls[index];
 
-                if (!response.ok) {
-                  return;
-                }
+          if (!url) {
+            continue;
+          }
 
-                const blob = await response.blob();
+          try {
+            const response = await fetch(url, { mode: "cors", credentials: "omit" });
 
-                if (!blob.type.startsWith("image/")) {
-                  return;
-                }
+            if (!response.ok) {
+              continue;
+            }
 
-                await writeWallpaperCache(db, cacheKey, { blob, savedAt: Date.now() });
-              } catch {
-                // 单张失败不阻塞其余预取
-              }
-            })(),
-          );
+            const blob = await response.blob();
+
+            if (!blob.type.startsWith("image/")) {
+              continue;
+            }
+
+            if (token !== bingPrefetchToken) {
+              return;
+            }
+
+            await writeWallpaperCache(db, cacheKey, { blob, savedAt: Date.now() });
+            wroteAny = true;
+          } catch {
+            // 单张失败不阻塞其余预取
+          }
         }
 
-        await Promise.all(queue);
-
-        if (queue.length) {
+        if (wroteAny && token === bingPrefetchToken) {
           pruneWallpaperCache(db);
         }
       })().catch(() => {
@@ -6524,6 +6562,32 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
       });
 
       return bingPrefetchPromise;
+    };
+
+    const scheduleBingPrefetch = () => {
+      if (newTabState.backgroundSource !== "bing") {
+        return;
+      }
+
+      if (bingPrefetchPromise && bingPrefetchDay === getWallpaperDayKey()) {
+        return;
+      }
+
+      if (bingPrefetchTimer || bingPrefetchIdleId) {
+        return;
+      }
+
+      const run = () => {
+        bingPrefetchTimer = 0;
+        bingPrefetchIdleId = 0;
+        prefetchBingWallpapers();
+      };
+
+      if (typeof window.requestIdleCallback === "function") {
+        bingPrefetchIdleId = window.requestIdleCallback(run, { timeout: 2500 });
+      } else {
+        bingPrefetchTimer = window.setTimeout(run, 800);
+      }
     };
 
     const loadBingWallpaper = async (index) => {
@@ -6653,6 +6717,7 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
 
       if (!wallpaperUrl) {
         wallpaperRequestToken += 1;
+        cancelBingPrefetch();
         releaseWallpaperObjectUrl();
         paintBackground("");
         return;
@@ -6660,18 +6725,17 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
 
       if (newTabState.backgroundSource !== "bing") {
         wallpaperRequestToken += 1;
+        cancelBingPrefetch();
         releaseWallpaperObjectUrl();
         paintBackground(wallpaperUrl);
         return;
       }
 
-      // 必应来源下启动后台预取：当前图先走缓存/直下，其余 7 张静默补齐。
-      prefetchBingWallpapers();
-
       const wallpaperKey = String(newTabState.wallpaperIndex);
 
       if (activeWallpaperObjectUrl && activeWallpaperKey === wallpaperKey) {
         paintBackground(activeWallpaperObjectUrl);
+        scheduleBingPrefetch();
         return;
       }
 
@@ -6688,6 +6752,8 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
           activeWallpaperObjectUrl = objectUrl;
           activeWallpaperKey = wallpaperKey;
           paintBackground(objectUrl);
+          // 等当前壁纸就绪后再在空闲时逐张补齐其余 7 张，避免与首屏抢带宽。
+          scheduleBingPrefetch();
         })
         .catch(() => {
           if (token !== wallpaperRequestToken) {
@@ -7813,6 +7879,7 @@ const serializedDefaultNewTabPayload = JSON.stringify(defaultNewTabPayload).repl
 
       // 换页时把在途请求作废，避免旧的 blob URL 在新页面上落地。
       wallpaperRequestToken += 1;
+      cancelBingPrefetch();
       releaseWallpaperObjectUrl();
 
       delete document.documentElement.dataset.newTabBackground;

@@ -1,6 +1,6 @@
 {
   "name": "portfolios",
-  "description": "张永鑫 Ethan Zhang 的个人作品集网站，展示全栈开发、AIGC 产品、项目经历、文章和简历。",
+  "description": "Yongxin Zhang 的个人作品集网站，展示全栈开发、AIGC 产品、项目经历、文章和简历。",
   "type": "module",
   "version": "3.0.0",
   "packageManager": "bun@1.3.10",

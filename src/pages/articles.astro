@@ -14,7 +14,7 @@ const articles = (await getCollection("articles"))
   .sort((a, b) => b.data.publishedDate.valueOf() - a.data.publishedDate.valueOf());
 ---
 
-<BaseLayout title="文章" description="张永鑫的文章、复盘和随手记录。" sideBarActiveItemID="articles">
+<BaseLayout title="文章" description="Yongxin Zhang 的文章、复盘和随手记录。" sideBarActiveItemID="articles">
   <h1 class="sr-only">文章</h1>
 
   <section class="grid w-full min-w-0 max-w-3xl gap-4">
