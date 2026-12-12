@@ -10,7 +10,7 @@ import rehypeMermaidBlocks from "./src/lib/rehype-mermaid-blocks.mjs";
 
 // https://astro.build/config
 export default defineConfig({
-  site: "https://itcox.cn",
+  site: "https://hey-yx.com",
   base: "/portfolio",
   security: {
     checkOrigin: false,
